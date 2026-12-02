@@ -264,6 +264,20 @@ func TestMappingsCRUDAndServiceReloadAPI(t *testing.T) {
 		t.Fatalf("update mapping: code=%d reloads=%d body=%s", rec.Code, ctrl.reloadCount, rec.Body.String())
 	}
 
+	// Export client config (unauthenticated -> 401; authenticated -> 200 with vless:// and TUN JSON).
+	rec = doReq(t, h, http.MethodGet, "/api/mappings/"+m.ID+"/client-config", "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("client-config without auth: expected 401, got %d", rec.Code)
+	}
+	srv.SetServerHost("vpn.test.local")
+	rec = doReq(t, h, http.MethodGet, "/api/mappings/"+m.ID+"/client-config", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("client-config: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "vless://11111111-1111-1111-1111-111111111111@vpn.test.local:10002") || !strings.Contains(rec.Body.String(), `"tun-in"`) {
+		t.Fatalf("unexpected client-config body: %s", rec.Body.String())
+	}
+
 	// Manual reload endpoint.
 	rec = doReq(t, h, http.MethodPost, "/api/service/reload", tok, nil)
 	if rec.Code != http.StatusOK || ctrl.reloadCount != 3 {

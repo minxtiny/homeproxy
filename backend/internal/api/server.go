@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
+	"homeproxy/internal/clientcfg"
 	"homeproxy/internal/health"
 	"homeproxy/internal/model"
 	"homeproxy/internal/singbox"
@@ -56,6 +58,7 @@ type Server struct {
 	prober     *health.Prober
 	controller ServiceController
 	adminToken string
+	serverHost string
 	mux        *http.ServeMux
 }
 
@@ -70,6 +73,11 @@ func NewServer(st *store.Store, prober *health.Prober, controller ServiceControl
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetServerHost configures the public hostname/IP used in exported client configs.
+func (s *Server) SetServerHost(host string) {
+	s.serverHost = strings.TrimSpace(host)
 }
 
 // Handler returns the root http.Handler for the API server.
@@ -91,6 +99,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/mappings", s.requireAuth(http.HandlerFunc(s.handleCreateMapping)))
 	s.mux.Handle("PUT /api/mappings/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateMapping)))
 	s.mux.Handle("DELETE /api/mappings/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteMapping)))
+	s.mux.Handle("GET /api/mappings/{id}/client-config", s.requireAuth(http.HandlerFunc(s.handleClientConfig)))
 
 	s.mux.Handle("GET /api/service/status", s.requireAuth(http.HandlerFunc(s.handleServiceStatus)))
 	s.mux.Handle("POST /api/service/reload", s.requireAuth(http.HandlerFunc(s.handleServiceReload)))
@@ -356,6 +365,37 @@ func (s *Server) handleDeleteMapping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	m, err := s.store.GetMapping(r.Context(), id)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+
+	host := s.resolveServerHost(r)
+	exported, err := clientcfg.Export(*m, host)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, exported)
+}
+
+func (s *Server) resolveServerHost(r *http.Request) string {
+	if s.serverHost != "" {
+		return s.serverHost
+	}
+	raw := strings.TrimSpace(r.Host)
+	if raw == "" {
+		return "127.0.0.1"
+	}
+	if h, _, err := net.SplitHostPort(raw); err == nil && h != "" {
+		return h
+	}
+	return strings.Trim(raw, "[]")
 }
 
 func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {

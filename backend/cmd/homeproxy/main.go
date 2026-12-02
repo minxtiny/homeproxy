@@ -53,6 +53,7 @@ func main() {
 
 	prober := health.NewProber(probeURL)
 	srv := api.NewServer(st, prober, ctrl, adminToken)
+	srv.SetServerHost(os.Getenv("HOMEPROXY_SERVER_HOST"))
 
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
