@@ -16,7 +16,7 @@ import type {
   SaveMappingInput,
   UpstreamProxy,
 } from '../types/api';
-import { generateRandomPassword, generateUUID } from '../utils/credentials';
+import { generateRandomPassword, generateSS2022Key, generateUUID } from '../utils/credentials';
 import { ClientConfigModal } from './ClientConfigModal';
 
 interface MappingsPanelProps {
@@ -87,10 +87,23 @@ export function MappingsPanel({
     setShowForm(true);
   }
 
+  function generateCredentialFor(type: InboundType, ssMethod: string): string {
+    if (type === 'vless') return generateUUID();
+    if (ssMethod.startsWith('2022-blake3-')) return generateSS2022Key(16);
+    return generateRandomPassword();
+  }
+
   function handleProtocolChange(next: InboundType) {
     setInboundType(next);
     if (!editing) {
-      setCredential(next === 'vless' ? generateUUID() : generateRandomPassword());
+      setCredential(generateCredentialFor(next, method));
+    }
+  }
+
+  function handleMethodChange(nextMethod: string) {
+    setMethod(nextMethod);
+    if (!editing) {
+      setCredential(generateCredentialFor(inboundType, nextMethod));
     }
   }
 
@@ -272,7 +285,7 @@ export function MappingsPanel({
                 <label className="block text-[11px] text-slate-400 mb-1">加密套件</label>
                 <select
                   value={method}
-                  onChange={(e) => setMethod(e.target.value)}
+                  onChange={(e) => handleMethodChange(e.target.value)}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 font-mono"
                 >
                   {SS_METHODS.map((m) => (
@@ -298,11 +311,7 @@ export function MappingsPanel({
                 />
                 <button
                   type="button"
-                  onClick={() =>
-                    setCredential(
-                      inboundType === 'vless' ? generateUUID() : generateRandomPassword()
-                    )
-                  }
+                  onClick={() => setCredential(generateCredentialFor(inboundType, method))}
                   title="随机生成"
                   className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 text-slate-300 hover:bg-slate-700 cursor-pointer"
                 >

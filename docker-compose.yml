@@ -1,0 +1,28 @@
+services:
+  homeproxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: homeproxy:latest
+    container_name: homeproxy
+    restart: unless-stopped
+    # 使用 host 网络模式，使 Web 面板动态增删的入站监听端口无需重启容器即可生效
+    network_mode: host
+    # 如需改为 bridge 模式，可注释上方 network_mode: host 并取消下方 ports 注释：
+    # ports:
+    #   - "8080:8080"
+    #   - "10001-10050:10001-10050"
+    environment:
+      HOMEPROXY_LISTEN: "${HOMEPROXY_LISTEN:-:8080}"
+      HOMEPROXY_ADMIN_TOKEN: "${HOMEPROXY_ADMIN_TOKEN:?HOMEPROXY_ADMIN_TOKEN must be set}"
+      HOMEPROXY_SERVER_HOST: "${HOMEPROXY_SERVER_HOST:-}"
+      HOMEPROXY_DB_PATH: "/data/homeproxy.db"
+      HOMEPROXY_SINGBOX_BIN: "/usr/local/bin/sing-box"
+      HOMEPROXY_SINGBOX_CONFIG: "/data/singbox.json"
+      HOMEPROXY_STATIC_DIR: "/app/static"
+      HOMEPROXY_PROBE_URL: "${HOMEPROXY_PROBE_URL:-https://api.ipify.org?format=json}"
+    volumes:
+      - homeproxy_data:/data
+
+volumes:
+  homeproxy_data:

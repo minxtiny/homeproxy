@@ -5,6 +5,16 @@ export function generateRandomPassword(length = 20): string {
   return Array.from(bytes, (b) => chars[b % chars.length]).join('');
 }
 
+export function generateSS2022Key(byteLength = 16): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  let bin = '';
+  for (const b of bytes) {
+    bin += String.fromCharCode(b);
+  }
+  return btoa(bin);
+}
+
 export function generateUUID(): string {
   if (typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
