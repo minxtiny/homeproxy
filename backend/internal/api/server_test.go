@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -292,5 +294,49 @@ func TestMappingsCRUDAndServiceReloadAPI(t *testing.T) {
 	rec = doReq(t, h, http.MethodDelete, "/api/upstreams/"+up.ID, tok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete unused upstream: expected 200, got %d", rec.Code)
+	}
+}
+
+func TestStaticDirHostingAndSPAFallback(t *testing.T) {
+	srv, _ := setupTestServer(t, "")
+	staticDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<html>SPA_INDEX</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(staticDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staticDir, "assets", "app.js"), []byte("console.log('ok');"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetStaticDir(staticDir)
+	h := srv.Handler()
+
+	// 1. Root serves index.html.
+	rec := doReq(t, h, http.MethodGet, "/", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "SPA_INDEX") {
+		t.Fatalf("GET /: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Static asset serves exact file.
+	rec = doReq(t, h, http.MethodGet, "/assets/app.js", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "console.log('ok')") {
+		t.Fatalf("GET /assets/app.js: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Unknown client route falls back to index.html.
+	rec = doReq(t, h, http.MethodGet, "/mappings", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "SPA_INDEX") {
+		t.Fatalf("GET /mappings SPA fallback: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. /api/* routes are NOT intercepted by SPA fallback.
+	rec = doReq(t, h, http.MethodGet, "/api/upstreams", "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/upstreams without auth: expected 401, got %d", rec.Code)
+	}
+	rec = doReq(t, h, http.MethodGet, "/api/nonexistent", "", nil)
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SPA_INDEX") {
+		t.Fatalf("GET /api/nonexistent: expected 404 without SPA fallback, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

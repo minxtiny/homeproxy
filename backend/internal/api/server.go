@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"homeproxy/internal/clientcfg"
@@ -52,13 +54,14 @@ func (c *SingboxController) Logs() []string {
 	return c.Runner.Logs()
 }
 
-// Server exposes the HomeProxy control-plane REST API.
+// Server exposes the HomeProxy control-plane REST API and optional SPA static assets.
 type Server struct {
 	store      *store.Store
 	prober     *health.Prober
 	controller ServiceController
 	adminToken string
 	serverHost string
+	staticDir  string
 	mux        *http.ServeMux
 }
 
@@ -80,9 +83,42 @@ func (s *Server) SetServerHost(host string) {
 	s.serverHost = strings.TrimSpace(host)
 }
 
+// SetStaticDir configures an optional directory of compiled frontend assets
+// served with SPA index.html fallback for non-API routes.
+func (s *Server) SetStaticDir(dir string) {
+	s.staticDir = strings.TrimSpace(dir)
+}
+
 // Handler returns the root http.Handler for the API server.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	if s.staticDir == "" {
+		return s.mux
+	}
+	fileServer := http.FileServer(http.Dir(s.staticDir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+
+		cleanPath := filepath.Clean("/" + r.URL.Path)
+		target := filepath.Join(s.staticDir, filepath.FromSlash(strings.TrimPrefix(cleanPath, "/")))
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+
+		indexPath := filepath.Join(s.staticDir, "index.html")
+		if _, err := os.Stat(indexPath); err == nil {
+			http.ServeFile(w, r, indexPath)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) registerRoutes() {
