@@ -1,0 +1,18 @@
+# Binaries & build artifacts
+backend/homeproxy
+*.exe
+*.out
+
+# SQLite databases & runtime data
+*.db
+*.db-shm
+*.db-wal
+data/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Environment
+.env
+.env.local
