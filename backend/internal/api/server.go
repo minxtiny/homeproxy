@@ -93,6 +93,12 @@ func (c *SingboxController) ScheduleReload(activeMappings int, delay time.Durati
 
 		c.execMu.Lock()
 		defer c.execMu.Unlock()
+		c.reloadMu.Lock()
+		closed := c.closed
+		c.reloadMu.Unlock()
+		if closed {
+			return
+		}
 		_ = c.Runner.Reload(c.ConfigPath, mappings)
 	})
 }
