@@ -13,14 +13,17 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"homeproxy/internal/health"
 	"homeproxy/internal/model"
+	"homeproxy/internal/singbox"
 	"homeproxy/internal/store"
 )
 
 type mockController struct {
 	reloadCount    int
+	lastDelay      time.Duration
 	lastConfig     []byte
 	activeMappings int
 	status         model.ServiceStatus
@@ -28,8 +31,21 @@ type mockController struct {
 }
 
 func (m *mockController) ApplyAndReload(_ context.Context, cfgData []byte, activeMappings int) error {
-	m.reloadCount++
+	if err := m.ValidateAndWrite(context.Background(), cfgData); err != nil {
+		return err
+	}
+	m.ScheduleReload(activeMappings, 0)
+	return nil
+}
+
+func (m *mockController) ValidateAndWrite(_ context.Context, cfgData []byte) error {
 	m.lastConfig = cfgData
+	return nil
+}
+
+func (m *mockController) ScheduleReload(activeMappings int, delay time.Duration) {
+	m.reloadCount++
+	m.lastDelay = delay
 	m.activeMappings = activeMappings
 	m.status = model.ServiceStatus{
 		Running:        true,
@@ -37,7 +53,6 @@ func (m *mockController) ApplyAndReload(_ context.Context, cfgData []byte, activ
 		ConfigPath:     "/tmp/singbox.json",
 		ActiveMappings: activeMappings,
 	}
-	return nil
 }
 
 func (m *mockController) Status() model.ServiceStatus {
@@ -383,5 +398,77 @@ func TestDirectMappingZeroUpstreamsAndExportAPI(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "ss://") || !strings.Contains(rec.Body.String(), "direct.test.local") {
 		t.Fatalf("unexpected direct client-config response: %s", rec.Body.String())
+	}
+	if ctrl.lastDelay != reloadDelay {
+		t.Fatalf("expected async reload delay %v, got %v", reloadDelay, ctrl.lastDelay)
+	}
+}
+
+func TestSingboxControllerScheduleReloadDebounceAndClose(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockBin := filepath.Join(tmpDir, "mock-sing-box.sh")
+	countFile := filepath.Join(tmpDir, "reloads.count")
+	script := `#!/bin/sh
+if [ "$1" = "check" ]; then
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  echo "run" >> "` + countFile + `"
+  trap 'exit 0' TERM INT
+  while true; do sleep 1; done
+fi
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(tmpDir, "singbox.json")
+	runner := singbox.NewRunner(mockBin)
+	t.Cleanup(func() { _ = runner.Stop() })
+
+	ctrl := &SingboxController{
+		BinPath:    mockBin,
+		ConfigPath: cfgPath,
+		Runner:     runner,
+	}
+	if err := ctrl.ValidateAndWrite(context.Background(), []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("ValidateAndWrite failed: %v", err)
+	}
+
+	// Burst of 3 rapid ScheduleReload calls should coalesce into 1 reload with activeMappings=5.
+	ctrl.ScheduleReload(1, 40*time.Millisecond)
+	ctrl.ScheduleReload(2, 40*time.Millisecond)
+	ctrl.ScheduleReload(5, 40*time.Millisecond)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st := ctrl.Status()
+		if st.Running && st.ActiveMappings == 5 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	st := ctrl.Status()
+	if !st.Running || st.ActiveMappings != 5 {
+		t.Fatalf("expected debounced reload with ActiveMappings=5, got %+v", st)
+	}
+
+	// Allow any stray execution window to pass, then verify only 1 reload ran.
+	time.Sleep(80 * time.Millisecond)
+	rawCount, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read count file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly 1 coalesced reload, got %d (%q)", len(lines), string(rawCount))
+	}
+
+	// Scheduling after Close or cancelling before delay must not run.
+	ctrl.ScheduleReload(9, 60*time.Millisecond)
+	ctrl.Close()
+	time.Sleep(100 * time.Millisecond)
+	if ctrl.Status().ActiveMappings != 5 {
+		t.Fatalf("expected Close to cancel pending reload, got %+v", ctrl.Status())
 	}
 }

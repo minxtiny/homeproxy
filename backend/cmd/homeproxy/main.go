@@ -46,6 +46,7 @@ func main() {
 		ConfigPath: singboxConfig,
 		Runner:     runner,
 	}
+	defer ctrl.Close()
 
 	if err := syncInitialConfig(context.Background(), st, ctrl); err != nil {
 		log.Printf("WARNING: initial sing-box startup failed: %v", err)

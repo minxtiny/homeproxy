@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"homeproxy/internal/clientcfg"
 	"homeproxy/internal/health"
@@ -20,11 +22,16 @@ import (
 	"homeproxy/internal/upstream"
 )
 
-const authCookieName = "homeproxy_token"
+const (
+	authCookieName = "homeproxy_token"
+	reloadDelay    = 150 * time.Millisecond
+)
 
 // ServiceController applies generated sing-box configs and manages the runtime process.
 type ServiceController interface {
 	ApplyAndReload(ctx context.Context, cfgData []byte, activeMappings int) error
+	ValidateAndWrite(ctx context.Context, cfgData []byte) error
+	ScheduleReload(activeMappings int, delay time.Duration)
 	Status() model.ServiceStatus
 	Logs() []string
 }
@@ -34,14 +41,74 @@ type SingboxController struct {
 	BinPath    string
 	ConfigPath string
 	Runner     *singbox.Runner
+
+	writeMu   sync.Mutex
+	reloadMu  sync.Mutex
+	execMu    sync.Mutex
+	timer     *time.Timer
+	gen       uint64
+	pending   int
+	closed    bool
 }
 
-// ApplyAndReload validates cfgData with sing-box check, writes it atomically, and reloads the runner.
+// ApplyAndReload validates cfgData with sing-box check, writes it atomically, and reloads the runner synchronously.
 func (c *SingboxController) ApplyAndReload(ctx context.Context, cfgData []byte, activeMappings int) error {
-	if err := singbox.WriteAndValidate(ctx, c.BinPath, c.ConfigPath, cfgData); err != nil {
+	if err := c.ValidateAndWrite(ctx, cfgData); err != nil {
 		return err
 	}
+	c.execMu.Lock()
+	defer c.execMu.Unlock()
 	return c.Runner.Reload(c.ConfigPath, activeMappings)
+}
+
+// ValidateAndWrite validates cfgData with sing-box check and atomically writes it to ConfigPath.
+func (c *SingboxController) ValidateAndWrite(ctx context.Context, cfgData []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return singbox.WriteAndValidate(ctx, c.BinPath, c.ConfigPath, cfgData)
+}
+
+// ScheduleReload debounces and serializes asynchronous sing-box process reloads.
+func (c *SingboxController) ScheduleReload(activeMappings int, delay time.Duration) {
+	c.reloadMu.Lock()
+	defer c.reloadMu.Unlock()
+	if c.closed {
+		return
+	}
+	c.gen++
+	myGen := c.gen
+	c.pending = activeMappings
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.timer = time.AfterFunc(delay, func() {
+		c.reloadMu.Lock()
+		if c.closed || c.gen != myGen {
+			c.reloadMu.Unlock()
+			return
+		}
+		mappings := c.pending
+		c.timer = nil
+		c.reloadMu.Unlock()
+
+		c.execMu.Lock()
+		defer c.execMu.Unlock()
+		_ = c.Runner.Reload(c.ConfigPath, mappings)
+	})
+}
+
+// Close cancels any pending scheduled reload and waits for an in-flight reload to finish.
+func (c *SingboxController) Close() {
+	c.reloadMu.Lock()
+	c.closed = true
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.reloadMu.Unlock()
+
+	c.execMu.Lock()
+	c.execMu.Unlock()
 }
 
 // Status returns the current sing-box service status.
@@ -353,11 +420,16 @@ func (s *Server) handleCreateMapping(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if err := s.syncSingbox(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mapping saved but sing-box reload failed: %v", err))
+	activeCount, err := s.validateAndWriteSingbox(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mapping saved but sing-box config check failed: %v", err))
 		return
 	}
 	writeJSON(w, http.StatusCreated, m)
+	flushResponse(w)
+	if s.controller != nil {
+		s.controller.ScheduleReload(activeCount, reloadDelay)
+	}
 }
 
 func (s *Server) handleUpdateMapping(w http.ResponseWriter, r *http.Request) {
@@ -383,11 +455,16 @@ func (s *Server) handleUpdateMapping(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if err := s.syncSingbox(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mapping updated but sing-box reload failed: %v", err))
+	activeCount, err := s.validateAndWriteSingbox(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mapping updated but sing-box config check failed: %v", err))
 		return
 	}
 	writeJSON(w, http.StatusOK, m)
+	flushResponse(w)
+	if s.controller != nil {
+		s.controller.ScheduleReload(activeCount, reloadDelay)
+	}
 }
 
 func (s *Server) handleDeleteMapping(w http.ResponseWriter, r *http.Request) {
@@ -396,11 +473,16 @@ func (s *Server) handleDeleteMapping(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if err := s.syncSingbox(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mapping deleted but sing-box reload failed: %v", err))
+	activeCount, err := s.validateAndWriteSingbox(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("mapping deleted but sing-box config check failed: %v", err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	flushResponse(w)
+	if s.controller != nil {
+		s.controller.ScheduleReload(activeCount, reloadDelay)
+	}
 }
 
 func (s *Server) handleClientConfig(w http.ResponseWriter, r *http.Request) {
@@ -442,7 +524,8 @@ func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleServiceReload(w http.ResponseWriter, r *http.Request) {
-	if err := s.syncSingbox(r.Context()); err != nil {
+	activeCount, err := s.validateAndWriteSingbox(r.Context())
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -450,19 +533,23 @@ func (s *Server) handleServiceReload(w http.ResponseWriter, r *http.Request) {
 		"status": s.controller.Status(),
 		"logs":   s.controller.Logs(),
 	})
+	flushResponse(w)
+	if s.controller != nil {
+		s.controller.ScheduleReload(activeCount, reloadDelay)
+	}
 }
 
-func (s *Server) syncSingbox(ctx context.Context) error {
+func (s *Server) validateAndWriteSingbox(ctx context.Context) (int, error) {
 	if s.controller == nil {
-		return nil
+		return 0, nil
 	}
 	mappings, err := s.store.ListEnabledMappings(ctx)
 	if err != nil {
-		return fmt.Errorf("list enabled mappings: %w", err)
+		return 0, fmt.Errorf("list enabled mappings: %w", err)
 	}
 	upstreams, err := s.store.ListUpstreams(ctx)
 	if err != nil {
-		return fmt.Errorf("list upstreams: %w", err)
+		return 0, fmt.Errorf("list upstreams: %w", err)
 	}
 	upstreamMap := make(map[string]model.UpstreamProxy, len(upstreams))
 	for _, u := range upstreams {
@@ -471,9 +558,18 @@ func (s *Server) syncSingbox(ctx context.Context) error {
 
 	cfgData, err := singbox.GenerateConfig(mappings, upstreamMap)
 	if err != nil {
-		return fmt.Errorf("generate sing-box config: %w", err)
+		return 0, fmt.Errorf("generate sing-box config: %w", err)
 	}
-	return s.controller.ApplyAndReload(ctx, cfgData, len(mappings))
+	if err := s.controller.ValidateAndWrite(ctx, cfgData); err != nil {
+		return 0, err
+	}
+	return len(mappings), nil
+}
+
+func flushResponse(w http.ResponseWriter) {
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 func decodeJSON(r *http.Request, dst any) error {

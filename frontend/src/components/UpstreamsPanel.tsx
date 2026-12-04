@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -28,6 +28,8 @@ export function UpstreamsPanel({ upstreams, onRefresh }: UpstreamsPanelProps) {
   const [submitting, setSubmitting] = useState(false);
   const [checkingId, setCheckingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const batchLockRef = useRef(false);
+  const addLockRef = useRef(false);
 
   // Single add form state
   const [name, setName] = useState('');
@@ -39,7 +41,8 @@ export function UpstreamsPanel({ upstreams, onRefresh }: UpstreamsPanelProps) {
 
   async function handleBatchSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!batchText.trim()) return;
+    if (!batchText.trim() || batchLockRef.current) return;
+    batchLockRef.current = true;
     setSubmitting(true);
     setErrorMsg('');
     setBatchResult(null);
@@ -55,12 +58,15 @@ export function UpstreamsPanel({ upstreams, onRefresh }: UpstreamsPanelProps) {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '批量导入失败');
     } finally {
+      batchLockRef.current = false;
       setSubmitting(false);
     }
   }
 
   async function handleAddSubmit(e: FormEvent) {
     e.preventDefault();
+    if (addLockRef.current) return;
+    addLockRef.current = true;
     setSubmitting(true);
     setErrorMsg('');
     try {
@@ -82,6 +88,7 @@ export function UpstreamsPanel({ upstreams, onRefresh }: UpstreamsPanelProps) {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '新增上游代理失败');
     } finally {
+      addLockRef.current = false;
       setSubmitting(false);
     }
   }
