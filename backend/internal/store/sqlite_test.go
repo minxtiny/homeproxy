@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"homeproxy/internal/model"
@@ -199,5 +201,147 @@ func TestStoreInputValidation(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for invalid port, got %v", err)
+	}
+}
+
+func TestDirectMappingCRUDAndSwitch(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	// Create direct mapping with empty UpstreamID.
+	m := &model.PortMapping{
+		Name:        "direct-ss",
+		ListenPort:  10010,
+		InboundType: model.InboundShadowsocks,
+		Credential:  "direct-pass",
+		Method:      "aes-128-gcm",
+		UpstreamID:  "",
+		Enabled:     true,
+		BlockQUIC:   true,
+	}
+	if err := st.CreateMapping(ctx, m); err != nil {
+		t.Fatalf("CreateMapping direct failed: %v", err)
+	}
+
+	got, err := st.GetMapping(ctx, m.ID)
+	if err != nil {
+		t.Fatalf("GetMapping failed: %v", err)
+	}
+	if got.UpstreamID != "" {
+		t.Fatalf("expected empty UpstreamID for direct mapping, got %q", got.UpstreamID)
+	}
+
+	// Switch direct -> upstream proxy -> back to direct.
+	u := &model.UpstreamProxy{Protocol: model.ProtocolHTTP, Host: "127.0.0.1", Port: 8080}
+	if err := st.CreateUpstream(ctx, u); err != nil {
+		t.Fatalf("CreateUpstream: %v", err)
+	}
+	got.UpstreamID = u.ID
+	if err := st.UpdateMapping(ctx, got); err != nil {
+		t.Fatalf("UpdateMapping to upstream: %v", err)
+	}
+	// While referencing u, deleting u must still be blocked by FK.
+	if err := st.DeleteUpstream(ctx, u.ID); !errors.Is(err, ErrUpstreamInUse) {
+		t.Fatalf("expected ErrUpstreamInUse, got %v", err)
+	}
+
+	got.UpstreamID = ""
+	if err := st.UpdateMapping(ctx, got); err != nil {
+		t.Fatalf("UpdateMapping back to direct: %v", err)
+	}
+	got2, _ := st.GetMapping(ctx, m.ID)
+	if got2.UpstreamID != "" {
+		t.Fatalf("expected empty UpstreamID after switch back, got %q", got2.UpstreamID)
+	}
+	// Now u is unreferenced and can be deleted.
+	if err := st.DeleteUpstream(ctx, u.ID); err != nil {
+		t.Fatalf("DeleteUpstream after switching to direct: %v", err)
+	}
+}
+
+func TestLegacyNotNullUpstreamMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	legacyDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+
+	legacySchema := `
+CREATE TABLE upstreams (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	protocol TEXT NOT NULL CHECK(protocol IN ('http', 'socks5')),
+	host TEXT NOT NULL,
+	port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+	username TEXT NOT NULL DEFAULT '',
+	password TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'unknown',
+	exit_ip TEXT NOT NULL DEFAULT '',
+	latency_ms INTEGER NOT NULL DEFAULT 0,
+	last_checked_at INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE TABLE mappings (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	listen_port INTEGER NOT NULL UNIQUE CHECK(listen_port BETWEEN 1 AND 65535),
+	inbound_type TEXT NOT NULL CHECK(inbound_type IN ('shadowsocks', 'vless')),
+	credential TEXT NOT NULL,
+	method TEXT NOT NULL DEFAULT '',
+	upstream_id TEXT NOT NULL REFERENCES upstreams(id) ON DELETE RESTRICT,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	block_quic INTEGER NOT NULL DEFAULT 1,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+INSERT INTO upstreams (id, name, protocol, host, port, created_at, updated_at)
+VALUES ('up_legacy', 'legacy', 'http', '127.0.0.1', 8080, 100, 100);
+INSERT INTO mappings (id, name, listen_port, inbound_type, credential, method, upstream_id, enabled, block_quic, created_at, updated_at)
+VALUES ('map_legacy', 'legacy-port', 10001, 'shadowsocks', 'pw', 'aes-128-gcm', 'up_legacy', 1, 1, 100, 100);
+`
+	if _, err := legacyDB.Exec(legacySchema); err != nil {
+		legacyDB.Close()
+		t.Fatalf("init legacy schema: %v", err)
+	}
+	legacyDB.Close()
+
+	// Opening via store.Open should migrate mappings.upstream_id to nullable while keeping existing rows & FK.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open legacy db failed: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	existing, err := st.GetMapping(ctx, "map_legacy")
+	if err != nil {
+		t.Fatalf("existing mapping lost after migration: %v", err)
+	}
+	if existing.UpstreamID != "up_legacy" || existing.ListenPort != 10001 {
+		t.Fatalf("unexpected migrated mapping: %+v", existing)
+	}
+
+	// Direct mapping creation now succeeds.
+	if err := st.CreateMapping(ctx, &model.PortMapping{
+		ListenPort:  10002,
+		InboundType: model.InboundVLESS,
+		Credential:  "11111111-1111-1111-1111-111111111111",
+		UpstreamID:  "",
+		Enabled:     true,
+		BlockQUIC:   true,
+	}); err != nil {
+		t.Fatalf("create direct mapping after migration failed: %v", err)
+	}
+
+	// Foreign key enforcement remains active for non-empty upstream_id.
+	if err := st.CreateMapping(ctx, &model.PortMapping{
+		ListenPort:  10003,
+		InboundType: model.InboundVLESS,
+		Credential:  "22222222-2222-2222-2222-222222222222",
+		UpstreamID:  "nonexistent",
+		Enabled:     true,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for bad FK after migration, got %v", err)
 	}
 }

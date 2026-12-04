@@ -340,3 +340,48 @@ func TestStaticDirHostingAndSPAFallback(t *testing.T) {
 		t.Fatalf("GET /api/nonexistent: expected 404 without SPA fallback, got code=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestDirectMappingZeroUpstreamsAndExportAPI(t *testing.T) {
+	srv, ctrl := setupTestServer(t, "")
+	srv.SetServerHost("direct.test.local")
+	h := srv.Handler()
+	const tok = "secret-admin-token"
+
+	// Create a direct mapping with 0 upstreams in database.
+	rec := doReq(t, h, http.MethodPost, "/api/mappings", tok, map[string]any{
+		"name":         "direct-node",
+		"listen_port":  10088,
+		"inbound_type": "shadowsocks",
+		"credential":   "direct-secret",
+		"method":       "aes-128-gcm",
+		"upstream_id":  "",
+		"enabled":      true,
+		"block_quic":   true,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create direct mapping: expected 201, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if ctrl.reloadCount != 1 || ctrl.activeMappings != 1 {
+		t.Fatalf("expected reloadCount=1 activeMappings=1, got %d / %d", ctrl.reloadCount, ctrl.activeMappings)
+	}
+	if !strings.Contains(string(ctrl.lastConfig), `"outbound": "direct"`) {
+		t.Fatalf("expected generated sing-box config to route to direct, got: %s", string(ctrl.lastConfig))
+	}
+
+	var m model.PortMapping
+	if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.UpstreamID != "" {
+		t.Fatalf("expected empty upstream_id, got %q", m.UpstreamID)
+	}
+
+	// Export client config for direct mapping succeeds.
+	rec = doReq(t, h, http.MethodGet, "/api/mappings/"+m.ID+"/client-config", tok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export direct client-config: expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "ss://") || !strings.Contains(rec.Body.String(), "direct.test.local") {
+		t.Fatalf("unexpected direct client-config response: %s", rec.Body.String())
+	}
+}

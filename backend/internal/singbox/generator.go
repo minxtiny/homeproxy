@@ -112,22 +112,23 @@ func GenerateConfig(mappings []model.PortMapping, upstreams map[string]model.Ups
 			return nil, fmt.Errorf("mapping %q has empty credential", m.ID)
 		}
 
-		u, ok := upstreams[m.UpstreamID]
-		if !ok {
-			return nil, fmt.Errorf("mapping %q references missing upstream %q", m.ID, m.UpstreamID)
-		}
-		if !model.IsValidProtocol(u.Protocol) || !model.IsValidPort(u.Port) || u.Host == "" {
-			return nil, fmt.Errorf("upstream %q has invalid endpoint configuration", u.ID)
-		}
-
 		inTag := InboundTag(m.ListenPort)
-		outTag := OutboundTag(u.ID)
-
 		inbounds = append(inbounds, buildInbound(m, inTag))
 
-		if !seenOutbounds[u.ID] {
-			seenOutbounds[u.ID] = true
-			outbounds = append(outbounds, buildOutbound(u, outTag))
+		outTag := "direct"
+		if m.UpstreamID != "" {
+			u, ok := upstreams[m.UpstreamID]
+			if !ok {
+				return nil, fmt.Errorf("mapping %q references missing upstream %q", m.ID, m.UpstreamID)
+			}
+			if !model.IsValidProtocol(u.Protocol) || !model.IsValidPort(u.Port) || u.Host == "" {
+				return nil, fmt.Errorf("upstream %q has invalid endpoint configuration", u.ID)
+			}
+			outTag = OutboundTag(u.ID)
+			if !seenOutbounds[u.ID] {
+				seenOutbounds[u.ID] = true
+				outbounds = append(outbounds, buildOutbound(u, outTag))
+			}
 		}
 
 		if m.BlockQUIC {

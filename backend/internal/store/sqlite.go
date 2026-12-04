@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS mappings (
 	inbound_type TEXT NOT NULL CHECK(inbound_type IN ('shadowsocks', 'vless')),
 	credential TEXT NOT NULL,
 	method TEXT NOT NULL DEFAULT '',
-	upstream_id TEXT NOT NULL REFERENCES upstreams(id) ON DELETE RESTRICT,
+	upstream_id TEXT REFERENCES upstreams(id) ON DELETE RESTRICT,
 	enabled INTEGER NOT NULL DEFAULT 1,
 	block_quic INTEGER NOT NULL DEFAULT 1,
 	created_at INTEGER NOT NULL,
@@ -91,7 +91,85 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 
+	if err := migrateMappingsNullableUpstream(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate mappings schema: %w", err)
+	}
+
 	return &Store{db: db}, nil
+}
+
+func migrateMappingsNullableUpstream(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(mappings)")
+	if err != nil {
+		return err
+	}
+	var needsMigration bool
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "upstream_id" && notnull == 1 {
+			needsMigration = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if !needsMigration {
+		return nil
+	}
+
+	// PRAGMA foreign_keys must be toggled outside a transaction in SQLite.
+	if _, err := db.Exec("PRAGMA foreign_keys = OFF;"); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = db.Exec("PRAGMA foreign_keys = ON;")
+	}()
+
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	const migrateSQL = `
+CREATE TABLE mappings_new (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	listen_port INTEGER NOT NULL UNIQUE CHECK(listen_port BETWEEN 1 AND 65535),
+	inbound_type TEXT NOT NULL CHECK(inbound_type IN ('shadowsocks', 'vless')),
+	credential TEXT NOT NULL,
+	method TEXT NOT NULL DEFAULT '',
+	upstream_id TEXT REFERENCES upstreams(id) ON DELETE RESTRICT,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	block_quic INTEGER NOT NULL DEFAULT 1,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+INSERT INTO mappings_new (
+	id, name, listen_port, inbound_type, credential, method,
+	upstream_id, enabled, block_quic, created_at, updated_at
+)
+SELECT
+	id, name, listen_port, inbound_type, credential, method,
+	NULLIF(upstream_id, ''), enabled, block_quic, created_at, updated_at
+FROM mappings;
+DROP TABLE mappings;
+ALTER TABLE mappings_new RENAME TO mappings;
+`
+	if _, err := tx.Exec(migrateSQL); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Close closes the underlying database connection.
@@ -263,7 +341,7 @@ func (s *Store) CreateMapping(ctx context.Context, m *model.PortMapping) error {
 			upstream_id, enabled, block_quic, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.Name, m.ListenPort, m.InboundType, m.Credential, m.Method,
-		m.UpstreamID, boolToInt(m.Enabled), boolToInt(m.BlockQUIC), m.CreatedAt, m.UpdatedAt,
+		nullableString(m.UpstreamID), boolToInt(m.Enabled), boolToInt(m.BlockQUIC), m.CreatedAt, m.UpdatedAt,
 	)
 	if err != nil {
 		return classifyMappingErr("insert mapping", err)
@@ -324,7 +402,7 @@ func (s *Store) UpdateMapping(ctx context.Context, m *model.PortMapping) error {
 		    upstream_id = ?, enabled = ?, block_quic = ?, updated_at = ?
 		WHERE id = ?`,
 		m.Name, m.ListenPort, m.InboundType, m.Credential, m.Method,
-		m.UpstreamID, boolToInt(m.Enabled), boolToInt(m.BlockQUIC), m.UpdatedAt, m.ID,
+		nullableString(m.UpstreamID), boolToInt(m.Enabled), boolToInt(m.BlockQUIC), m.UpdatedAt, m.ID,
 	)
 	if err != nil {
 		return classifyMappingErr("update mapping", err)
@@ -380,14 +458,16 @@ func scanUpstream(s rowScanner) (*model.UpstreamProxy, error) {
 
 func scanMapping(s rowScanner) (*model.PortMapping, error) {
 	var m model.PortMapping
+	var upstreamID sql.NullString
 	var enabled, blockQUIC int
 	err := s.Scan(
 		&m.ID, &m.Name, &m.ListenPort, &m.InboundType, &m.Credential, &m.Method,
-		&m.UpstreamID, &enabled, &blockQUIC, &m.CreatedAt, &m.UpdatedAt,
+		&upstreamID, &enabled, &blockQUIC, &m.CreatedAt, &m.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	m.UpstreamID = upstreamID.String
 	m.Enabled = enabled != 0
 	m.BlockQUIC = blockQUIC != 0
 	return &m, nil
@@ -436,10 +516,15 @@ func validateMapping(m *model.PortMapping) error {
 	if strings.TrimSpace(m.Credential) == "" {
 		return fmt.Errorf("%w: credential is required", ErrInvalidInput)
 	}
-	if strings.TrimSpace(m.UpstreamID) == "" {
-		return fmt.Errorf("%w: upstream_id is required", ErrInvalidInput)
-	}
+	m.UpstreamID = strings.TrimSpace(m.UpstreamID)
 	return nil
+}
+
+func nullableString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
 }
 
 func classifyMappingErr(op string, err error) error {

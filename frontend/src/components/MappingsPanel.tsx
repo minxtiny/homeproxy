@@ -109,10 +109,6 @@ export function MappingsPanel({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!upstreamId) {
-      setErrorMsg('请先选择一个上游代理节点');
-      return;
-    }
     setSubmitting(true);
     setErrorMsg('');
 
@@ -198,9 +194,7 @@ export function MappingsPanel({
         <button
           type="button"
           onClick={openCreate}
-          disabled={upstreams.length === 0}
-          title={upstreams.length === 0 ? '请先添加上游代理节点' : undefined}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50 cursor-pointer"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-500 cursor-pointer"
         >
           <Plus className="h-3.5 w-3.5" />
           新建端口映射
@@ -254,12 +248,9 @@ export function MappingsPanel({
               <select
                 value={upstreamId}
                 onChange={(e) => setUpstreamId(e.target.value)}
-                required
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
               >
-                <option value="" disabled>
-                  选择上游节点...
-                </option>
+                <option value="">本机直连 (direct)</option>
                 {upstreams.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.name} ({u.protocol}://{u.host}:{u.port})
@@ -397,7 +388,13 @@ export function MappingsPanel({
                       </span>
                     </td>
                     <td className="px-4 py-3 text-slate-300">
-                      {up ? (
+                      {!m.upstream_id ? (
+                        <div>
+                          <span className="inline-flex items-center rounded bg-sky-500/15 px-2 py-0.5 text-sky-300">
+                            本机直连 (direct)
+                          </span>
+                        </div>
+                      ) : up ? (
                         <div>
                           <div>{up.name}</div>
                           <div className="font-mono text-[11px] text-slate-400">
