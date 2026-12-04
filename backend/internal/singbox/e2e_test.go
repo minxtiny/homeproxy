@@ -242,3 +242,99 @@ func TestE2EMultiExitIsolation(t *testing.T) {
 		t.Fatalf("after port B request: hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
 	}
 }
+
+// TestE2EDirectExit verifies with real /usr/bin/sing-box processes that a
+// mapping with empty UpstreamID routes traffic directly to the destination
+// without any upstream proxy.
+func TestE2EDirectExit(t *testing.T) {
+	const realBin = "/usr/bin/sing-box"
+	if _, err := os.Stat(realBin); err != nil {
+		t.Skip("/usr/bin/sing-box not present in test environment")
+	}
+
+	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ECHO_DIRECT_OK")
+	}))
+	t.Cleanup(echoSrv.Close)
+
+	srvPort := allocFreePort(t)
+	cliPort := allocFreePort(t)
+
+	tmpDir := t.TempDir()
+	srvCfgData, err := GenerateConfig([]model.PortMapping{
+		{
+			ID:          "map_direct",
+			ListenPort:  srvPort,
+			InboundType: model.InboundShadowsocks,
+			Credential:  "e2e-direct-secret",
+			Method:      "aes-128-gcm",
+			UpstreamID:  "",
+			Enabled:     true,
+			BlockQUIC:   true,
+		},
+	}, map[string]model.UpstreamProxy{})
+	if err != nil {
+		t.Fatalf("GenerateConfig direct: %v", err)
+	}
+	srvCfgPath := filepath.Join(tmpDir, "server-direct.json")
+	if err := WriteAndValidate(context.Background(), realBin, srvCfgPath, srvCfgData); err != nil {
+		t.Fatalf("WriteAndValidate server direct config: %v", err)
+	}
+
+	srvRunner := NewRunner(realBin)
+	if err := srvRunner.Start(srvCfgPath, 1); err != nil {
+		t.Fatalf("start sing-box server: %v", err)
+	}
+	t.Cleanup(func() { _ = srvRunner.Stop() })
+
+	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", srvPort), 5*time.Second)
+
+	clientCfg := map[string]any{
+		"log": map[string]any{"level": "warn"},
+		"inbounds": []map[string]any{
+			{"type": "http", "tag": "cli-direct", "listen": "127.0.0.1", "listen_port": cliPort},
+		},
+		"outbounds": []map[string]any{
+			{
+				"type":        "shadowsocks",
+				"tag":         "srv-direct",
+				"server":      "127.0.0.1",
+				"server_port": srvPort,
+				"method":      "aes-128-gcm",
+				"password":    "e2e-direct-secret",
+			},
+		},
+		"route": map[string]any{"final": "srv-direct"},
+	}
+	clientCfgBytes, err := json.MarshalIndent(clientCfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCfgPath := filepath.Join(tmpDir, "client-direct.json")
+	if err := WriteAndValidate(context.Background(), realBin, cliCfgPath, clientCfgBytes); err != nil {
+		t.Fatalf("WriteAndValidate client direct config: %v", err)
+	}
+
+	cliRunner := NewRunner(realBin)
+	if err := cliRunner.Start(cliCfgPath, 1); err != nil {
+		t.Fatalf("start sing-box client: %v", err)
+	}
+	t.Cleanup(func() { _ = cliRunner.Stop() })
+
+	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", cliPort), 5*time.Second)
+
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", cliPort))
+	c := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
+		Timeout:   5 * time.Second,
+	}
+	resp, err := c.Get(echoSrv.URL + "/direct")
+	if err != nil {
+		t.Fatalf("GET via direct mapping failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ECHO_DIRECT_OK" {
+		t.Fatalf("expected ECHO_DIRECT_OK, got %q", string(body))
+	}
+}

@@ -127,6 +127,58 @@ func TestGenerateConfigErrors(t *testing.T) {
 	}
 }
 
+func TestGenerateConfigDirectExit(t *testing.T) {
+	raw, err := GenerateConfig([]model.PortMapping{
+		{
+			ID:          "m-direct",
+			ListenPort:  10099,
+			InboundType: model.InboundShadowsocks,
+			Credential:  "direct-pass",
+			Method:      "aes-128-gcm",
+			UpstreamID:  "",
+			Enabled:     true,
+			BlockQUIC:   true,
+		},
+	}, map[string]model.UpstreamProxy{})
+	if err != nil {
+		t.Fatalf("GenerateConfig direct failed: %v", err)
+	}
+
+	var cfg Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("unmarshal direct config: %v", err)
+	}
+	if len(cfg.Inbounds) != 1 || cfg.Inbounds[0].Tag != "in-10099" {
+		t.Fatalf("unexpected inbounds: %+v", cfg.Inbounds)
+	}
+	if len(cfg.Outbounds) != 1 || cfg.Outbounds[0].Tag != "direct" {
+		t.Fatalf("expected only direct outbound, got %+v", cfg.Outbounds)
+	}
+
+	var sawQUICReject, sawDirectRoute bool
+	for _, r := range cfg.Route.Rules {
+		if len(r.Inbound) == 1 && r.Inbound[0] == "in-10099" {
+			if r.Protocol == "quic" && r.Action == "reject" {
+				sawQUICReject = true
+			}
+			if r.Outbound == "direct" {
+				sawDirectRoute = true
+			}
+		}
+	}
+	if !sawQUICReject || !sawDirectRoute {
+		t.Fatalf("expected QUIC reject and direct route, got rules=%+v", cfg.Route.Rules)
+	}
+
+	const realBin = "/usr/bin/sing-box"
+	if _, err := os.Stat(realBin); err == nil {
+		cfgPath := filepath.Join(t.TempDir(), "direct.json")
+		if err := WriteAndValidate(context.Background(), realBin, cfgPath, raw); err != nil {
+			t.Fatalf("real sing-box check for direct config failed: %v", err)
+		}
+	}
+}
+
 func TestWriteAndValidateAtomicAndCheck(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgPath := filepath.Join(tmpDir, "singbox.json")
