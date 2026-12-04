@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { LogOut, Network, Server, ShieldCheck } from 'lucide-react';
 import { apiClient, ApiError, setUnauthorizedHandler } from './api/client';
 import { LoginView } from './components/LoginView';
@@ -18,6 +18,7 @@ export function App() {
   const [logs, setLogs] = useState<string[]>([]);
   const [reloading, setReloading] = useState(false);
   const [bannerError, setBannerError] = useState('');
+  const reloadTimerRef = useRef<number | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
@@ -45,7 +46,12 @@ export function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => setAuthed(false));
     void loadAll();
-    return () => setUnauthorizedHandler(null);
+    return () => {
+      setUnauthorizedHandler(null);
+      if (reloadTimerRef.current !== null) {
+        window.clearTimeout(reloadTimerRef.current);
+      }
+    };
   }, [loadAll]);
 
   async function handleReload() {
@@ -55,6 +61,13 @@ export function App() {
       const res = await apiClient.reloadService();
       setServiceStatus(res.status);
       setLogs(res.logs ?? []);
+      if (reloadTimerRef.current !== null) {
+        window.clearTimeout(reloadTimerRef.current);
+      }
+      reloadTimerRef.current = window.setTimeout(() => {
+        reloadTimerRef.current = null;
+        void loadAll();
+      }, 450);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : '重载服务失败');
     } finally {

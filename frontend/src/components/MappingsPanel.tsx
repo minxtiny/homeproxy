@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Dices,
   Edit2,
@@ -41,6 +41,26 @@ export function MappingsPanel({
   const [showForm, setShowForm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const submitLockRef = useRef(false);
+  const refreshTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+      }
+    };
+  }, []);
+
+  function scheduleDelayedRefresh() {
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      void onRefresh();
+    }, 450);
+  }
 
   // Form fields
   const [name, setName] = useState('');
@@ -109,6 +129,8 @@ export function MappingsPanel({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setSubmitting(true);
     setErrorMsg('');
 
@@ -131,6 +153,7 @@ export function MappingsPanel({
       }
       setShowForm(false);
       await onRefresh();
+      scheduleDelayedRefresh();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         setErrorMsg(`端口 ${listenPort} 已被其他映射占用，请更换监听端口。`);
@@ -138,6 +161,7 @@ export function MappingsPanel({
         setErrorMsg(err instanceof Error ? err.message : '保存映射失败');
       }
     } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   }
@@ -156,6 +180,7 @@ export function MappingsPanel({
         block_quic: m.block_quic,
       });
       await onRefresh();
+      scheduleDelayedRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '切换状态失败');
     }
@@ -166,6 +191,7 @@ export function MappingsPanel({
     try {
       await apiClient.deleteMapping(m.id);
       await onRefresh();
+      scheduleDelayedRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '删除映射失败');
     }

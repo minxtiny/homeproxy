@@ -30,18 +30,21 @@ func allocFreePort(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-func waitForTCPReady(t *testing.T, addr string, timeout time.Duration) {
+func waitForSingboxStarted(t *testing.T, name string, runner *Runner, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
-		if err == nil {
-			_ = c.Close()
-			return
+		for _, line := range runner.Logs() {
+			if strings.Contains(line, "sing-box started") {
+				return
+			}
 		}
-		time.Sleep(50 * time.Millisecond)
+		if st := runner.Status(); !st.Running {
+			t.Fatalf("%s exited prematurely (lastError=%q, logs=%v)", name, st.LastError, runner.Logs())
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %s to listen", addr)
+	t.Fatalf("timed out waiting for %s to start (logs=%v)", name, runner.Logs())
 }
 
 func startTaggedMockProxy(t *testing.T, tag string, hits *atomic.Int32) (host string, port int) {
@@ -159,13 +162,12 @@ func TestE2EMultiExitIsolation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srvRunner.Stop() })
 
-	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", srvPortA), 5*time.Second)
-	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", srvPortB), 5*time.Second)
+	waitForSingboxStarted(t, "srvRunner", srvRunner, 5*time.Second)
 
 	// Start a real sing-box client instance with two local HTTP inbounds
 	// forwarding into srvPortA (SS) and srvPortB (VLESS) respectively.
 	clientCfg := map[string]any{
-		"log": map[string]any{"level": "warn"},
+		"log": map[string]any{"level": "info"},
 		"inbounds": []map[string]any{
 			{"type": "http", "tag": "cli-a", "listen": "127.0.0.1", "listen_port": cliPortA},
 			{"type": "http", "tag": "cli-b", "listen": "127.0.0.1", "listen_port": cliPortB},
@@ -210,8 +212,7 @@ func TestE2EMultiExitIsolation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cliRunner.Stop() })
 
-	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", cliPortA), 5*time.Second)
-	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", cliPortB), 5*time.Second)
+	waitForSingboxStarted(t, "cliRunner", cliRunner, 5*time.Second)
 
 	sendViaClient := func(localPort int) string {
 		proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", localPort))
@@ -287,10 +288,10 @@ func TestE2EDirectExit(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srvRunner.Stop() })
 
-	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", srvPort), 5*time.Second)
+	waitForSingboxStarted(t, "srvRunner", srvRunner, 5*time.Second)
 
 	clientCfg := map[string]any{
-		"log": map[string]any{"level": "warn"},
+		"log": map[string]any{"level": "info"},
 		"inbounds": []map[string]any{
 			{"type": "http", "tag": "cli-direct", "listen": "127.0.0.1", "listen_port": cliPort},
 		},
@@ -321,7 +322,7 @@ func TestE2EDirectExit(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cliRunner.Stop() })
 
-	waitForTCPReady(t, fmt.Sprintf("127.0.0.1:%d", cliPort), 5*time.Second)
+	waitForSingboxStarted(t, "cliRunner", cliRunner, 5*time.Second)
 
 	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", cliPort))
 	c := &http.Client{
@@ -330,7 +331,7 @@ func TestE2EDirectExit(t *testing.T) {
 	}
 	resp, err := c.Get(echoSrv.URL + "/direct")
 	if err != nil {
-		t.Fatalf("GET via direct mapping failed: %v", err)
+		t.Fatalf("GET via direct mapping failed: %v (srvLogs=%v, cliLogs=%v)", err, srvRunner.Logs(), cliRunner.Logs())
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
